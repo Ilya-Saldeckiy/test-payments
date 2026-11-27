@@ -1,0 +1,70 @@
+x-app: &app
+  build: .
+  image: async-payments:local
+  init: true
+  restart: on-failure
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payments-local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "payments", "-d", "payments"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  rabbitmq:
+    image: rabbitmq:4.2-management-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: payments
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-rabbit-local}
+    ports:
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+  api:
+    <<: *app
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn payments.api.main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://payments:${POSTGRES_PASSWORD:-payments-local}@postgres/payments
+      API_KEY: ${API_KEY:-local-dev-key}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  consumer:
+    <<: *app
+    command: ["python", "-m", "payments.worker.main"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://payments:${POSTGRES_PASSWORD:-payments-local}@postgres/payments
+      RABBITMQ_URL: amqp://payments:${RABBITMQ_PASSWORD:-rabbit-local}@rabbitmq/
+    depends_on:
+      api:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    stop_grace_period: 20s
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
